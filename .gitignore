@@ -1,0 +1,10 @@
+__pycache__/
+build/
+dist/
+# Binários do FFmpeg (cerca de 150 MB): copie para pyTubeSaver/ffmpeg/ antes de empacotar
+ffmpeg/
+*.mp4
+*.mp3
+*.wav
+*.m4a
+*.webm
