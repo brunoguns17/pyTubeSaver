@@ -1,6 +1,8 @@
 """PyTube: baixa vídeos e áudios do YouTube."""
 import ctypes
+import hashlib
 import io
+import json
 import os
 import queue
 import re
@@ -9,17 +11,28 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tkinter as tk
 import tkinter.font as tkfont
 from dataclasses import dataclass
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Optional
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from PIL import Image, ImageOps, ImageTk
 from pytubefix import YouTube
 
 APP_NAME = "PyTube"
+# Aumente a cada release. O app só se atualiza se a tag da última release for maior que isto.
+APP_VERSION = "1.0.0"
+
+# Atualização automática: o exe procura a última release deste repositório e baixa o
+# arquivo UPDATE_ASSET anexado a ela.
+GITHUB_REPO = "brunoguns17/pyTubeSaver"
+UPDATE_ASSET = "PyTube.exe"
+UPDATE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+UPDATE_CHUNK = 256 * 1024
 
 MODE_VIDEO = "video"
 MODE_AUDIO = "audio"
@@ -54,7 +67,25 @@ COLOR_BLUE_HOVER = "#1557b0"
 COLOR_SUCCESS = "#1e8e3e"
 COLOR_SUCCESS_HOVER = "#187533"
 
+# Os links de download do YouTube são assinados, vencem e às vezes são recusados com 403.
+# Quando isso acontece, o vídeo é recarregado para obter links novos: primeiro com o cliente
+# padrão e depois com o ANDROID_VR. No pytubefix 11.2.1, os clientes web (WEB, MWEB, TV) falham
+# ao ler o player do YouTube e o IOS usa SABR, por isso ficaram de fora.
+RETRY_CLIENTS = (None, "ANDROID_VR")  # None = cliente padrão do pytubefix
+
 HINT_PASTE_LINK = "Cole o link e clique em Carregar."
+HINT_OUTDATED = (
+    "o YouTube bloqueou este pedido, o que costuma indicar que o PyTube está desatualizado.\n\n"
+    "Feche e abra o PyTube: ao abrir, ele procura e instala as atualizações publicadas."
+)
+
+# Vídeos do autoteste: a versão 8.12.1 do pytubefix falhou neles quando o YouTube passou a
+# bloqueá-la. Todos precisam funcionar, porque alguns vídeos continuam abrindo em versões velhas.
+SELF_TEST_URLS = (
+    "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+    "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+    "https://www.youtube.com/watch?v=9bZkp7q19f0",
+)
 
 
 class DownloadCancelled(Exception):
@@ -73,6 +104,115 @@ class DownloadJob:
     @property
     def needs_ffmpeg(self):
         return self.video_stream is not None or self.audio_format != FORMAT_NONE
+
+
+@dataclass
+class UpdateInfo:
+    """Uma release do GitHub mais nova que esta versão."""
+    tag: str
+    url: str
+    size: int
+    sha256: Optional[str]
+    page: str
+
+
+def parse_version(text):
+    """'v1.2.3' -> (1, 2, 3); None se o texto não for uma versão."""
+    match = re.fullmatch(r"[vV]?(\d+(?:\.\d+)*)", (text or "").strip())
+    return tuple(int(part) for part in match.group(1).split(".")) if match else None
+
+
+def check_for_update():
+    """Devolve a última release, se for mais nova e tiver o exe anexado; senão, None."""
+    request = Request(UPDATE_API_URL, headers={
+        "Accept": "application/vnd.github+json",
+        "User-Agent": f"{APP_NAME}/{APP_VERSION}",
+    })
+    try:
+        with urlopen(request, timeout=10) as response:
+            release = json.load(response)
+    except HTTPError as e:
+        if e.code == 404:  # o repositório ainda não tem nenhuma release
+            return None
+        raise
+    latest = parse_version(release.get("tag_name"))
+    if latest is None or latest <= parse_version(APP_VERSION):
+        return None
+    asset = next((a for a in release.get("assets", [])
+                  if a.get("name", "").lower() == UPDATE_ASSET.lower()), None)
+    if asset is None:
+        return None
+    digest = asset.get("digest") or ""
+    return UpdateInfo(
+        tag=release["tag_name"],
+        url=asset["browser_download_url"],
+        size=asset["size"],
+        sha256=digest.split(":", 1)[1].lower() if digest.startswith("sha256:") else None,
+        page=release.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases/latest",
+    )
+
+
+def download_update(info, target, on_progress):
+    """Baixa o exe novo e confere tamanho e SHA-256, para nunca instalar um arquivo corrompido."""
+    request = Request(info.url, headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"})
+    digest = hashlib.sha256()
+    done = 0
+    try:
+        with urlopen(request, timeout=30) as response, open(target, "wb") as f:
+            while chunk := response.read(UPDATE_CHUNK):
+                f.write(chunk)
+                digest.update(chunk)
+                done += len(chunk)
+                if info.size:
+                    on_progress(min(100, done * 100 // info.size))
+        if done != info.size:
+            raise RuntimeError("o arquivo baixado está incompleto.")
+        if info.sha256 and digest.hexdigest() != info.sha256:
+            raise RuntimeError("o arquivo baixado está corrompido.")
+    except BaseException:
+        remove_quietly(target)
+        raise
+
+
+def remove_quietly(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def old_exe_path(exe):
+    return exe + ".old"
+
+
+def install_update(exe, new_file):
+    """Troca o exe. O Windows não deixa apagar um exe aberto, mas deixa renomeá-lo."""
+    old = old_exe_path(exe)
+    remove_quietly(old)
+    os.replace(exe, old)
+    try:
+        os.replace(new_file, exe)
+    except OSError:
+        os.replace(old, exe)
+        raise
+
+
+def restart(exe):
+    # Sem esta variável, o exe novo do PyInstaller usaria a pasta temporária deste, que é
+    # apagada quando este processo fecha.
+    env = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"}
+    subprocess.Popen([exe], env=env, cwd=os.path.dirname(exe), close_fds=True)
+
+
+def cleanup_previous_update(exe):
+    """Apaga o exe da versão anterior. Ele pode ainda estar fechando, então tenta algumas vezes."""
+    old = old_exe_path(exe)
+    remove_quietly(exe + ".new")
+    for _ in range(20):
+        if not os.path.exists(old):
+            return
+        remove_quietly(old)
+        time.sleep(1)
 
 
 def get_application_path():
@@ -166,6 +306,23 @@ def list_video_streams(yt):
     return in_range or streams
 
 
+def same_video_stream(yt, chosen):
+    """Acha em `yt` o stream escolhido pelo usuário, que muda quando o vídeo é recarregado."""
+    streams = list_video_streams(yt)
+    for match in (
+        lambda s: s.itag == chosen.itag,
+        lambda s: (s.resolution, s.fps) == (chosen.resolution, chosen.fps),
+    ):
+        found = next((s for s in streams if match(s)), None)
+        if found is not None:
+            return found
+    if not streams:
+        raise RuntimeError("Nenhuma qualidade de vídeo disponível.")
+    # A qualidade escolhida sumiu: usa a mais próxima abaixo dela, ou a menor que houver.
+    below = [s for s in streams if resolution_value(s) <= resolution_value(chosen)]
+    return below[0] if below else streams[-1]
+
+
 def best_audio_stream(yt, prefer_mp4):
     """Escolhe a faixa original, sem dublagem, de maior bitrate."""
     streams = list(yt.streams.filter(only_audio=True))
@@ -257,6 +414,8 @@ class PyTubeApp:
         self.progress_range = (0, 100)
         self.cancel_event = threading.Event()
         self.events = queue.Queue()
+        self.pending_update = None
+        self.updating = False
 
         self.url_var = tk.StringVar()
         self.load_state_var = tk.StringVar(value=HINT_PASTE_LINK)
@@ -282,6 +441,9 @@ class PyTubeApp:
         self._on_mode_changed()
         self.url_var.trace_add("write", lambda *_args: self._refresh_controls())
         self._poll_events()
+        # Só o exe se atualiza: rodando pelo .py, quem atualiza é o git.
+        if getattr(sys, "frozen", False):
+            threading.Thread(target=self._update_check_worker, daemon=True).start()
 
     # ---------- Interface ----------
 
@@ -597,6 +759,9 @@ class PyTubeApp:
     def _set_busy(self, busy):
         self.busy = busy
         self._refresh_controls()
+        if not busy and self.pending_update is not None:
+            # Espera a tela atualizar antes de abrir a pergunta.
+            self.master.after(300, self._offer_update)
 
     def _set_progress(self, percent):
         self.progress_bar["value"] = percent
@@ -637,6 +802,85 @@ class PyTubeApp:
             pass
         finally:
             self.master.after(POLL_INTERVAL_MS, self._poll_events)
+
+    # ---------- Atualização ----------
+
+    def _update_check_worker(self):
+        cleanup_previous_update(sys.executable)
+        try:
+            info = check_for_update()
+        except Exception:
+            return  # sem internet ou GitHub fora do ar: tenta na próxima vez que abrir
+        if info is not None:
+            self._post(self._on_update_found, info)
+
+    def _on_update_found(self, info):
+        self.pending_update = info
+        if not self.busy:
+            self._offer_update()
+
+    def _offer_update(self):
+        """Pergunta se pode atualizar; nunca interrompe um carregamento ou download."""
+        info = self.pending_update
+        if info is None or self.busy:
+            return
+        self.pending_update = None
+        if not messagebox.askyesno(
+                APP_NAME,
+                f"Há uma nova versão do {APP_NAME}: {info.tag} (você tem a {APP_VERSION}).\n\n"
+                "Deseja atualizar agora? O app será reiniciado."):
+            return
+        self.updating = True
+        self.progress_bar["value"] = 0
+        self.status_var.set("Baixando atualização...")
+        self._set_busy(True)
+        threading.Thread(target=self._update_worker, args=(info,), daemon=True).start()
+
+    def _update_worker(self, info):
+        exe = sys.executable
+        new_file = exe + ".new"
+        try:
+            download_update(info, new_file, lambda p: self._post(self._set_update_progress, p))
+            install_update(exe, new_file)
+        except Exception as e:
+            remove_quietly(new_file)
+            self._post(self._on_update_error, info, e)
+        else:
+            self._post(self._on_update_installed, exe)
+
+    def _set_update_progress(self, percent):
+        self.progress_bar["value"] = percent
+        self.status_var.set(f"Baixando atualização: {percent}%")
+
+    def _on_update_installed(self, exe):
+        try:
+            restart(exe)
+        except OSError as e:
+            self.updating = False
+            self._set_busy(False)
+            self.status_var.set("Atualização instalada. Abra o PyTube de novo.")
+            messagebox.showinfo(APP_NAME, f"Atualização instalada, mas o app não reiniciou: {e}\n\n"
+                                          "Abra o PyTube de novo.")
+            return
+        self.master.destroy()
+
+    def _on_update_error(self, info, error):
+        self.updating = False
+        self.progress_bar["value"] = 0
+        self.status_var.set("A atualização falhou.")
+        self._set_busy(False)
+        if isinstance(error, PermissionError):
+            reason = "sem permissão para alterar a pasta do PyTube"
+        else:
+            reason = str(error)
+        if messagebox.askyesno(
+                "Erro",
+                f"Não foi possível atualizar: {reason}\n\n"
+                "Deseja abrir a página da nova versão para baixá-la manualmente?"):
+            try:
+                open_path(info.page)
+            except OSError as e:
+                messagebox.showerror("Erro", f"Não foi possível abrir: {e}")
 
     # ---------- Pasta de destino ----------
 
@@ -688,7 +932,10 @@ class PyTubeApp:
             meta = f"{yt.author} · {format_duration(yt.length)}"
             thumbnail = fetch_thumbnail(yt)
         except Exception as e:
-            self._post(self._on_load_error, str(e))
+            # Comparado pelo nome para o app não depender de uma classe interna do pytubefix,
+            # que pode mudar quando a biblioteca for atualizada.
+            outdated = type(e).__name__ == "BotDetection"
+            self._post(self._on_load_error, HINT_OUTDATED if outdated else str(e))
         else:
             self._post(self._on_load_done, yt, streams, title, meta, thumbnail)
 
@@ -772,12 +1019,53 @@ class PyTubeApp:
         else:
             self._post(self._on_download_done, saved)
 
-    def _fetch(self, stream, temp, filename, start, width):
-        self.progress_range = (start, width)
-        path = stream.download(output_path=temp, filename=filename)
-        if not path or not os.path.getsize(path):
-            raise RuntimeError("O YouTube não entregou o arquivo. Tente novamente.")
-        return path
+    def _fetch(self, job, pick, temp, filename, start, width):
+        """Baixa o stream que `pick(yt)` escolhe e devolve (caminho, stream).
+
+        Se o YouTube recusar o link com 403, recarrega o vídeo para obter links novos e tenta de
+        novo, com cada cliente de RETRY_CLIENTS.
+        """
+        yt = job.yt
+        retries = iter(RETRY_CLIENTS)
+        while True:
+            stream = pick(yt)
+            self.progress_range = (start, width)
+            self._post(self._set_progress, start)
+            try:
+                path = stream.download(output_path=temp, filename=filename, skip_existing=False)
+            except HTTPError as e:
+                if e.code != 403:
+                    raise
+                yt = self._reload_for_retry(job.yt.watch_url, retries)
+                if yt is None:
+                    raise RuntimeError(
+                        "o YouTube recusou o download (HTTP 403), mesmo após novas tentativas. "
+                        "Tente de novo em alguns minutos. Se continuar, feche e abra o PyTube "
+                        "para procurar uma atualização.") from e
+                continue
+            if not path or not os.path.getsize(path):
+                raise RuntimeError("O YouTube não entregou o arquivo. Tente novamente.")
+            return path, stream
+
+    def _reload_for_retry(self, url, retries):
+        """Carrega o vídeo de novo, o que gera links novos; devolve None se acabarem os clientes."""
+        for client in retries:
+            if self.cancel_event.is_set():
+                raise DownloadCancelled()
+            self._post(self.status_var.set, "O YouTube recusou o link. Tentando de novo...")
+            options = {"client": client} if client else {}
+            try:
+                yt = YouTube(url, on_progress_callback=self._on_progress, **options)
+                yt.streams  # força a leitura dos links agora, dentro do try
+                return yt
+            except Exception:
+                continue
+        return None
+
+    def _reload(self, url, client):
+        """Carrega o vídeo de novo, o que gera links de download novos."""
+        options = {"client": client} if client else {}
+        return YouTube(url, on_progress_callback=self._on_progress, **options)
 
     def _prepare_processing(self, message):
         if self.cancel_event.is_set():
@@ -792,11 +1080,13 @@ class PyTubeApp:
         return target
 
     def _save_video(self, job, ffmpeg, temp):
+        chosen = job.video_stream
+        video_file, _ = self._fetch(
+            job, lambda yt: same_video_stream(yt, chosen), temp, "video.mp4", 0, 50)
+        audio_file, audio_stream = self._fetch(
+            job, lambda yt: best_audio_stream(yt, prefer_mp4=True), temp, "audio.tmp", 50, 50)
         # AAC entra no MP4 sem recodificar, então evita perda de qualidade e é mais rápido.
-        audio_stream = best_audio_stream(job.yt, prefer_mp4=True)
         audio_codec = "copy" if audio_stream.mime_type == "audio/mp4" else "aac"
-        video_file = self._fetch(job.video_stream, temp, "video.mp4", 0, 50)
-        audio_file = self._fetch(audio_stream, temp, "audio.tmp", 50, 50)
 
         self._prepare_processing("Mesclando vídeo e áudio...")
         output = os.path.join(temp, "saida.mp4")
@@ -807,8 +1097,9 @@ class PyTubeApp:
     def _save_audio(self, job, ffmpeg, temp):
         convert = job.audio_format != FORMAT_NONE
         # Sem conversão, o M4A é o formato que mais players abrem.
-        stream = best_audio_stream(job.yt, prefer_mp4=not convert)
-        audio_file = self._fetch(stream, temp, "audio.tmp", 0, 100)
+        audio_file, stream = self._fetch(
+            job, lambda yt: best_audio_stream(yt, prefer_mp4=not convert),
+            temp, "audio.tmp", 0, 100)
 
         if not convert:
             is_mp4 = stream.mime_type == "audio/mp4"
@@ -918,11 +1209,42 @@ def hide_child_consoles():
     subprocess.Popen = HiddenPopen
 
 
+def self_test(log_path):
+    """Testa o app sem abrir a janela, para o atualizar.py. Retorna 0 só se tudo funcionar."""
+    def log(message):
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(message + "\n")
+
+    if find_ffmpeg() is None:
+        log("FALHOU: FFmpeg não encontrado.")
+        return 1
+
+    failed = False
+    for url in SELF_TEST_URLS:
+        try:
+            yt = YouTube(url)
+            title = yt.title
+            if not list_video_streams(yt):
+                raise RuntimeError("nenhuma qualidade de vídeo disponível")
+            stream = best_audio_stream(yt, prefer_mp4=True)
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+                path = stream.download(output_path=temp, filename="audio.tmp")
+                if not path or not os.path.getsize(path):
+                    raise RuntimeError("o áudio veio vazio")
+            log(f"OK: {title}")
+        except Exception as e:
+            log(f"FALHOU: {url}: {type(e).__name__}: {e}")
+            failed = True
+    return 1 if failed else 0
+
+
 def main():
     if os.name == "nt":
         hide_child_consoles()
         # Sem isto, o Windows abre um diálogo se o FFmpeg testado não achar suas DLLs.
         ctypes.windll.kernel32.SetErrorMode(SEM_FAILCRITICALERRORS)
+        if len(sys.argv) == 3 and sys.argv[1] == "--testar":
+            sys.exit(self_test(sys.argv[2]))
         try:
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except (AttributeError, OSError):
